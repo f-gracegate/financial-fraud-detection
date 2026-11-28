@@ -1,0 +1,112 @@
+# Local development stack. Do not use these credentials anywhere else.
+name: financial-fraud-detection
+
+x-backend: &backend
+  build:
+    context: ./backend
+    args:
+      INSTALL_DEV: "true"
+  env_file:
+    - ./backend/.env.example
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ffd_owner
+      POSTGRES_PASSWORD: ffd_owner_dev
+      POSTGRES_DB: ffd
+      APP_DB_USER: ffd_app
+      APP_DB_PASSWORD: ffd_app_dev
+    ports:
+      - "127.0.0.1:5732:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infrastructure/database/init:/docker-entrypoint-initdb.d:ro
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ffd_owner -d ffd"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6679:6379"
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    <<: *backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://ffd_app:ffd_app_dev@postgres:5432/ffd
+      MIGRATION_DATABASE_URL: postgresql+psycopg://ffd_owner:ffd_owner_dev@postgres:5432/ffd
+      TEST_DATABASE_URL: postgresql+psycopg://ffd_app:ffd_app_dev@postgres:5432/ffd_test
+      TEST_MIGRATION_DATABASE_URL: postgresql+psycopg://ffd_owner:ffd_owner_dev@postgres:5432/ffd_test
+      REDIS_URL: redis://redis:6379/0
+      TEST_REDIS_URL: redis://redis:6379/1
+      FORWARDED_ALLOW_IPS: "*"
+    command: >
+      sh -c "alembic upgrade head && python -m app.cli seed --demo &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --proxy-headers --forwarded-allow-ips=$${FORWARDED_ALLOW_IPS:-127.0.0.1}"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    ports:
+      - "127.0.0.1:8300:8000"
+    volumes:
+      - ./backend:/srv
+      - objects:/data/objects
+    networks: [internal]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    # Runs alert follow-up, webhooks, push notifications, retention and billing jobs.
+    <<: *backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://ffd_app:ffd_app_dev@postgres:5432/ffd
+      REDIS_URL: redis://redis:6379/0
+    command: python -m app.workers.jobs
+    volumes:
+      - ./backend:/srv
+      - objects:/data/objects
+    networks: [internal]
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile.dev
+    environment:
+      API_INTERNAL_URL: http://backend:8000
+      WATCHPACK_POLLING: "true"
+    ports:
+      - "127.0.0.1:3830:3000"
+    volumes:
+      - ./apps/web:/app
+      - /app/node_modules
+      - /app/.next
+    networks: [internal]
+    depends_on:
+      - backend
+
+networks:
+  internal:
+
+volumes:
+  objects:
+  pgdata:
